@@ -25,7 +25,6 @@ import jax.numpy as jnp
 from flax import nnx
 
 from losslab.config import ModelConfig, TrainingConfig, resolve_training_geometry
-from losslab.data.loader import build_dataloader
 from losslab.model.param_count import count_params
 from losslab.model.transformer import TransformerLM
 from losslab.training.trainer import Trainer
@@ -432,6 +431,7 @@ def main() -> None:
         logger.info("using_synthetic_data")
     elif args.data_path is not None:
         from losslab.data.dataset import TokenDataset
+        from losslab.data.loader import build_dataloader
 
         train_ds = TokenDataset(args.data_path, model_cfg.max_seq_len, split="train")
         val_ds = TokenDataset(args.data_path, model_cfg.max_seq_len, split="val")
