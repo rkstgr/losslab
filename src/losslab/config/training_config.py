@@ -7,9 +7,9 @@ for production runs) optimizers.
 from __future__ import annotations
 
 import math
-from typing import Literal, Optional
+from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator, computed_field
+from pydantic import BaseModel, Field, computed_field, model_validator
 
 
 class TrainingConfig(BaseModel):
@@ -25,11 +25,15 @@ class TrainingConfig(BaseModel):
     # Batch configuration
     # ------------------------------------------------------------------
     batch_size: int = Field(
-        default=32, ge=1, le=65536,
+        default=32,
+        ge=1,
+        le=65536,
         description="Per-device micro-batch size (in sequences).",
     )
     gradient_accumulation_steps: int = Field(
-        default=1, ge=1, le=4096,
+        default=1,
+        ge=1,
+        le=4096,
         description="Number of micro-batches accumulated before a weight update.",
     )
 
@@ -45,23 +49,33 @@ class TrainingConfig(BaseModel):
     # Learning rate and schedule
     # ------------------------------------------------------------------
     learning_rate: float = Field(
-        default=3e-4, gt=0.0, le=10.0,
+        default=3e-4,
+        gt=0.0,
+        le=10.0,
         description="Peak learning rate after warmup.",
     )
     warmup_steps: int = Field(
-        default=2000, ge=0, le=10_000_000,
+        default=2000,
+        ge=0,
+        le=10_000_000,
         description="Number of linear warmup steps.",
     )
     total_steps: int = Field(
-        default=100_000, ge=1, le=100_000_000,
+        default=100_000,
+        ge=1,
+        le=100_000_000,
         description="Total number of training steps.",
     )
-    lr_decay_steps: Optional[int] = Field(
-        default=None, ge=1, le=100_000_000,
+    lr_decay_steps: int | None = Field(
+        default=None,
+        ge=1,
+        le=100_000_000,
         description="Steps over which cosine decay runs. Defaults to total_steps.",
     )
     min_lr_ratio: float = Field(
-        default=0.1, ge=0.0, le=1.0,
+        default=0.1,
+        ge=0.0,
+        le=1.0,
         description="Ratio of minimum LR to peak LR at end of decay.",
     )
 
@@ -69,19 +83,27 @@ class TrainingConfig(BaseModel):
     # AdamW hyperparameters (used when optimizer == "adamw")
     # ------------------------------------------------------------------
     weight_decay: float = Field(
-        default=0.1, ge=0.0, le=10.0,
+        default=0.1,
+        ge=0.0,
+        le=10.0,
         description="Decoupled weight-decay coefficient (AdamW).",
     )
     beta1: float = Field(
-        default=0.9, ge=0.0, lt=1.0,
+        default=0.9,
+        ge=0.0,
+        lt=1.0,
         description="Adam first-moment decay rate.",
     )
     beta2: float = Field(
-        default=0.95, ge=0.0, lt=1.0,
+        default=0.95,
+        ge=0.0,
+        lt=1.0,
         description="Adam second-moment decay rate.",
     )
     epsilon: float = Field(
-        default=1e-8, gt=0.0, le=1e-1,
+        default=1e-8,
+        gt=0.0,
+        le=1e-1,
         description="Adam numerical stability constant.",
     )
 
@@ -89,7 +111,9 @@ class TrainingConfig(BaseModel):
     # Muon hyperparameters (used when optimizer == "muon")
     # ------------------------------------------------------------------
     muon_momentum: float = Field(
-        default=0.95, ge=0.0, lt=1.0,
+        default=0.95,
+        ge=0.0,
+        lt=1.0,
         description="Muon momentum coefficient. nanochat default: 0.95.",
     )
     muon_nesterov: bool = Field(
@@ -97,11 +121,15 @@ class TrainingConfig(BaseModel):
         description="Use Nesterov-style gradient in Muon.",
     )
     muon_ns_steps: int = Field(
-        default=5, ge=1, le=20,
+        default=5,
+        ge=1,
+        le=20,
         description="Newton-Schulz orthogonalization iteration count.",
     )
     muon_weight_decay: float = Field(
-        default=0.01, ge=0.0, le=10.0,
+        default=0.01,
+        ge=0.0,
+        le=10.0,
         description="Decoupled weight decay for Muon.",
     )
 
@@ -109,38 +137,52 @@ class TrainingConfig(BaseModel):
     # Gradient clipping (shared by all optimizers)
     # ------------------------------------------------------------------
     grad_clip_norm: float = Field(
-        default=1.0, gt=0.0, le=1000.0,
+        default=1.0,
+        gt=0.0,
+        le=1000.0,
         description="Maximum global gradient norm for clipping.",
     )
 
     # ------------------------------------------------------------------
     # Token budget
     # ------------------------------------------------------------------
-    token_budget: Optional[int] = Field(
-        default=None, ge=1,
+    token_budget: int | None = Field(
+        default=None,
+        ge=1,
         description="Optional total token budget. Overrides total_steps if set.",
     )
-    total_batch_tokens: Optional[int] = Field(
-        default=None, ge=1,
+    total_batch_tokens: int | None = Field(
+        default=None,
+        ge=1,
         description="Optional effective global batch size in tokens.",
+    )
+    peak_flops: float | None = Field(
+        default=None,
+        gt=0.0,
+        description="Optional hardware peak FLOPS used for MFU logging.",
     )
 
     # ------------------------------------------------------------------
     # Checkpointing
     # ------------------------------------------------------------------
     checkpoint_dir: str = Field(
-        default="checkpoints/", min_length=1,
+        default="checkpoints/",
+        min_length=1,
         description="Directory for saving checkpoints.",
     )
     save_every_steps: int = Field(
-        default=5000, ge=1, le=10_000_000,
+        default=5000,
+        ge=1,
+        le=10_000_000,
         description="Checkpoint saving frequency in steps.",
     )
     keep_last_n: int = Field(
-        default=3, ge=1, le=1000,
+        default=3,
+        ge=1,
+        le=1000,
         description="Number of most-recent checkpoints to retain.",
     )
-    resume_from: Optional[str] = Field(
+    resume_from: str | None = Field(
         default=None,
         description="Path to a checkpoint to resume training from.",
     )
@@ -149,11 +191,15 @@ class TrainingConfig(BaseModel):
     # Evaluation
     # ------------------------------------------------------------------
     eval_every_steps: int = Field(
-        default=1000, ge=1, le=10_000_000,
+        default=1000,
+        ge=1,
+        le=10_000_000,
         description="Evaluation frequency in steps.",
     )
     eval_steps: int = Field(
-        default=100, ge=1, le=100_000,
+        default=100,
+        ge=1,
+        le=100_000,
         description="Number of evaluation batches per evaluation run.",
     )
 
@@ -161,7 +207,9 @@ class TrainingConfig(BaseModel):
     # Logging
     # ------------------------------------------------------------------
     log_every_steps: int = Field(
-        default=10, ge=1, le=1_000_000,
+        default=10,
+        ge=1,
+        le=1_000_000,
         description="Training metric logging frequency in steps.",
     )
     use_wandb: bool = Field(
@@ -173,11 +221,11 @@ class TrainingConfig(BaseModel):
         min_length=1,
         description="Weights & Biases project name.",
     )
-    wandb_entity: Optional[str] = Field(
+    wandb_entity: str | None = Field(
         default=None,
         description="Optional Weights & Biases entity/team.",
     )
-    wandb_run_name: Optional[str] = Field(
+    wandb_run_name: str | None = Field(
         default=None,
         description="Optional Weights & Biases run name.",
     )
@@ -207,7 +255,7 @@ class TrainingConfig(BaseModel):
     # ------------------------------------------------------------------
 
     @model_validator(mode="after")
-    def _default_lr_decay_steps(self) -> "TrainingConfig":
+    def _default_lr_decay_steps(self) -> TrainingConfig:
         if self.lr_decay_steps is None:
             self.lr_decay_steps = self.total_steps
         return self
@@ -249,7 +297,7 @@ class TrainingConfig(BaseModel):
         seq_len: int,
         batch_size: int = 32,
         **overrides,
-    ) -> "TrainingConfig":
+    ) -> TrainingConfig:
         """Build a TrainingConfig for a scaling law experiment run.
 
         Computes total_steps from the token budget and sets reasonable

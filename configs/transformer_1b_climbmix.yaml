@@ -4,6 +4,7 @@ dataset: hf:karpathy/climbmix-400b-shuffle
 seq_length: 2048
 batch_size: 8
 total_batch_tokens: 524288
+peak_flops: null
 dataset_num_shards: 170
 dataset_cache_dir: data/hf
 tokenizer_path: data/tokenizers/climbmix/tokenizer.json

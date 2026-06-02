@@ -126,6 +126,7 @@ def _build_parser(config: dict[str, Any]):
     parser.add_argument(
         "--total-batch-tokens", type=int, default=_cfg(config, "total_batch_tokens")
     )
+    parser.add_argument("--peak-flops", type=float, default=_cfg(config, "peak_flops"))
     parser.add_argument("--warmup-steps", type=int, default=_cfg(config, "warmup_steps"))
     parser.add_argument(
         "--gradient-accumulation-steps",
@@ -253,6 +254,7 @@ def _dry_run_summary(args, model_cfg: ModelConfig, train_cfg: TrainingConfig, ge
         "total_training_tokens": geometry.total_training_tokens,
         "optimizer": train_cfg.optimizer,
         "dtype": train_cfg.dtype,
+        "peak_flops": train_cfg.peak_flops,
         "dataset": args.dataset or ("synthetic" if args.use_synthetic else args.data_path),
         "tokenizer_path": args.tokenizer_path,
         "tokenizer_exists": bool(args.tokenizer_path and Path(args.tokenizer_path).exists()),
@@ -306,6 +308,7 @@ def main() -> None:
             optimizer=args.optimizer,
             dtype=args.dtype,
             total_batch_tokens=geometry.total_batch_tokens,
+            peak_flops=args.peak_flops,
             learning_rate=args.learning_rate or 3e-4,
         )
         _dry_run_summary(args, model_cfg, train_cfg, geometry)
@@ -349,6 +352,7 @@ def main() -> None:
         learning_rate=args.learning_rate or 3e-4,
         total_steps=total_steps,
         total_batch_tokens=geometry.total_batch_tokens,
+        peak_flops=args.peak_flops,
         warmup_steps=args.warmup_steps or (0 if args.model_size == "nano" else 100),
         optimizer=args.optimizer,
         checkpoint_dir=args.checkpoint_dir,

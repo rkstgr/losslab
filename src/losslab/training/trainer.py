@@ -1,10 +1,12 @@
 """Enterprise-grade training loop for TransformerLM."""
+
 from __future__ import annotations
 
 import signal
 import time
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -13,11 +15,12 @@ import structlog
 from flax import nnx
 
 from losslab.config import ModelConfig, TrainingConfig
+from losslab.evaluation.metrics import bits_per_byte
+from losslab.model.param_count import compute_mfu, count_params, estimate_flops_per_token
 from losslab.model.transformer import TransformerLM
-from losslab.model.param_count import count_params, estimate_flops_per_token, compute_mfu
+from losslab.training.checkpoint import CheckpointManager
 from losslab.training.loss import cross_entropy_loss
 from losslab.training.optimizer import build_optimizer
-from losslab.training.checkpoint import CheckpointManager
 
 logger = structlog.get_logger()
 
@@ -73,8 +76,7 @@ class Trainer:
                 self.global_step = self.ckpt_manager.load(
                     resume_path, model, optimizer=self.optimizer
                 )
-                logger.info("resumed_from_checkpoint",
-                            step=self.global_step, path=str(resume_path))
+                logger.info("resumed_from_checkpoint", step=self.global_step, path=str(resume_path))
             else:
                 logger.warning("resume_path_not_found", path=str(resume_path))
 
@@ -140,7 +142,7 @@ class Trainer:
             return
         self._wandb_run.log(metrics, step=step)
 
-    def _handle_interrupt(self, signum: int, frame: Any) -> None:
+    def _handle_interrupt(self, _signum: int, _frame: Any) -> None:
         """Handle SIGINT by setting interrupt flag."""
         logger.warning("interrupt_received", step=self.global_step)
         self._interrupted = True
@@ -152,6 +154,7 @@ class Trainer:
         batch: dict[str, jax.Array],
     ) -> tuple[dict[str, jax.Array], Any]:
         """JIT-compiled loss/grad computation for one micro-batch."""
+
         def loss_fn(model: TransformerLM) -> tuple[jax.Array, dict[str, jax.Array]]:
             logits, _ = model(
                 batch["input_ids"],
@@ -277,7 +280,11 @@ class Trainer:
         val_loss = total_loss / total_tokens
         val_ppl = min(float(jnp.exp(jnp.float32(val_loss))), 1e6)
 
-        return {"val_loss": val_loss, "val_ppl": val_ppl}
+        return {
+            "val_loss": val_loss,
+            "val_ppl": val_ppl,
+            "val_bpb": bits_per_byte(val_loss),
+        }
 
     def train(self) -> dict[str, Any]:
         """Main training loop.
@@ -293,16 +300,16 @@ class Trainer:
         for step in range(self.global_step, self.train_cfg.total_steps):
             if self._interrupted:
                 logger.info("training_interrupted", step=step)
-                self.ckpt_manager.save(step, self.model, {"interrupted": True},
-                                       optimizer=self.optimizer)
+                self.ckpt_manager.save(
+                    step, self.model, {"interrupted": True}, optimizer=self.optimizer
+                )
                 break
 
             self.global_step = step
 
             # Get micro-batches for this optimizer step.
             micro_batches = [
-                next(self.train_loader)
-                for _ in range(self.train_cfg.gradient_accumulation_steps)
+                next(self.train_loader) for _ in range(self.train_cfg.gradient_accumulation_steps)
             ]
 
             # Training step
@@ -314,12 +321,18 @@ class Trainer:
             tokens_in_step = int(metrics.get("n_tokens", 0))
             self.total_tokens_seen += tokens_in_step
             tokens_per_sec = tokens_in_step / max(step_time, 1e-6)
+            mfu = (
+                compute_mfu(tokens_per_sec, self.model_cfg, self.train_cfg.peak_flops)
+                if self.train_cfg.peak_flops is not None
+                else 0.0
+            )
             step_metrics = {
                 "train/loss": metrics["loss"],
                 "train/ce_loss": metrics["ce_loss"],
                 "train/z_loss": metrics["z_loss"],
                 "train/grad_norm": metrics["grad_norm"],
                 "train/tokens_per_sec": tokens_per_sec,
+                "train/mfu": mfu,
                 "train/step_time_ms": step_time * 1000,
                 "train/n_tokens": tokens_in_step,
                 "train/tokens_seen": self.total_tokens_seen,
@@ -328,23 +341,31 @@ class Trainer:
             # Log metrics
             if step % self.train_cfg.log_every_steps == 0:
                 logger.info(
-                    "train_step",
-                    step=step,
-                    loss=round(metrics["loss"], 4),
-                    grad_norm=round(metrics["grad_norm"], 4),
-                    tokens_per_sec=int(tokens_per_sec),
-                    step_time_ms=round(step_time * 1000, 1),
+                    "train_step "
+                    f"step={step:>6d} "
+                    f"loss={metrics['loss']:>8.4f} "
+                    f"grad_norm={metrics['grad_norm']:>8.4f} "
+                    f"tok/sec={tokens_per_sec:>10.0f} "
+                    f"mfu={mfu * 100:>7.2f}% "
+                    f"dt_ms={step_time * 1000:>9.1f}"
                 )
                 self._log_wandb(step_metrics, step=step)
 
             # Evaluate
             if self.val_loader and step > 0 and step % self.train_cfg.eval_every_steps == 0:
                 val_metrics = self.evaluate()
-                logger.info("eval", step=step, **{k: round(v, 4) for k, v in val_metrics.items()})
+                logger.info(
+                    "eval "
+                    f"step={step:>6d} "
+                    f"val_loss={val_metrics.get('val_loss', float('inf')):>8.4f} "
+                    f"val_ppl={val_metrics.get('val_ppl', float('inf')):>10.4f} "
+                    f"val_bpb={val_metrics.get('val_bpb', float('inf')):>8.4f}"
+                )
                 self._log_wandb(
                     {
                         "eval/loss": val_metrics.get("val_loss", float("inf")),
                         "eval/perplexity": val_metrics.get("val_ppl", float("inf")),
+                        "eval/bpb": val_metrics.get("val_bpb", float("inf")),
                         "eval/best_loss": min(
                             self.best_val_loss,
                             val_metrics.get("val_loss", float("inf")),
@@ -359,8 +380,7 @@ class Trainer:
 
             # Save checkpoint
             if step > 0 and step % self.train_cfg.save_every_steps == 0:
-                self.ckpt_manager.save(step, self.model, metrics,
-                                       optimizer=self.optimizer)
+                self.ckpt_manager.save(step, self.model, metrics, optimizer=self.optimizer)
 
         # Final save
         total_time = time.time() - start_time
@@ -370,8 +390,9 @@ class Trainer:
             "total_time_seconds": total_time,
             "total_params": self.param_counts.get("total", 0),
         }
-        self.ckpt_manager.save(self.global_step, self.model, final_metrics,
-                               optimizer=self.optimizer)
+        self.ckpt_manager.save(
+            self.global_step, self.model, final_metrics, optimizer=self.optimizer
+        )
 
         if self._wandb_run is not None:
             self._wandb_run.summary.update(final_metrics)

@@ -23,7 +23,7 @@ env/
 outputs/
 checkpoints/
 results/
-data/
+/data/
 *.h5
 *.hdf5
 wandb/
