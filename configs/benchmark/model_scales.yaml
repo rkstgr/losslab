@@ -1,0 +1,45 @@
+scales:
+  nano:
+    target_params: dev
+    purpose: local iteration and CI
+    first_hardware: cpu
+    parity_role: trainer smoke test
+  100m:
+    target_params: 100_000_000
+    purpose: first real loss-parity anchor
+    first_hardware: 1xh100
+    parity_role: compare LossLab JAX against PyTorch nanochat
+  300m:
+    target_params: 300_000_000
+    purpose: main research iteration scale
+    first_hardware: 1xh100
+    parity_role: compare loss, tokens/sec, and MFU
+  1b:
+    target_params: 1_000_000_000
+    purpose: distributed throughput baseline
+    first_hardware: 8xh100
+    parity_role: verify multi-GPU semantics and MFU
+  7b:
+    target_params: 7_000_000_000
+    purpose: systems and sharding benchmark
+    first_hardware: 8xh100
+    parity_role: defer until smaller baselines are trusted
+
+reporting:
+  required_fields:
+    - scale
+    - actual_trainable_params
+    - architecture_shape
+    - implementation
+    - git_commit
+    - dataset
+    - tokenizer
+    - token_budget
+    - global_batch_tokens
+    - optimizer
+    - dtype
+    - hardware
+    - peak_flops_assumption
+    - tokens_per_second
+    - mfu
+    - validation_loss

@@ -1,0 +1,109 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+#build-backend = "setuptools.backends._legacy:_Backend"
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "losslab"
+version = "0.1.0"
+description = "Clean JAX/Flax NNX lab for nanochat-style language model training experiments"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+authors = [{name = "LossLab Team"}]
+
+dependencies = [
+    "jax>=0.4.35",
+    "jaxlib>=0.4.35",
+    "flax>=0.12.0",
+    "optax>=0.2.4",
+    "orbax-checkpoint>=0.9.0",
+    "tiktoken>=0.7.0",
+    "datasets>=2.20.0",
+    "pyarrow>=15.0.0",
+    "requests>=2.32.0",
+    "tokenizers>=0.19.0",
+    "numpy>=1.26.0",
+    "h5py>=3.11.0",
+    "hydra-core>=1.3.2",
+    "omegaconf>=2.3.0",
+    "pydantic>=2.8.0",
+    "structlog>=24.4.0",
+    "wandb>=0.17.0",
+    "tensorboard>=2.17.0",
+    "prometheus-client>=0.20.0",
+    "fastapi>=0.111.0",
+    "uvicorn[standard]>=0.30.0",
+    "rich>=13.7.0",
+    "scipy>=1.14.0",
+    "matplotlib>=3.9.0",
+    "pandas>=2.2.0",
+    "seaborn>=0.13.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.2.0",
+    "pytest-cov>=5.0.0",
+    "pytest-xdist>=3.5.0",
+    "ruff>=0.5.0",
+    "mypy>=1.10.0",
+    "pre-commit>=3.7.0",
+    "ipykernel>=6.29.0",
+]
+
+[tool.pixi.workspace]
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "linux-64"]
+
+[tool.pixi.dependencies]
+python = ">=3.11,<3.13"
+
+[tool.pixi.pypi-dependencies]
+losslab = { path = ".", editable = true }
+
+[tool.pixi.feature.cuda12.target.linux-64.pypi-dependencies]
+jax = { version = ">=0.4.36", extras = ["cuda12"] }
+
+[tool.pixi.environments]
+cpu = ["dev"]
+cuda12 = ["dev", "cuda12"]
+
+[tool.pixi.tasks]
+devices = { cmd = "python -c \"import jax; print(jax.devices())\"", default-environment = "cpu" }
+lint = { cmd = "ruff check src/losslab tests scripts && ruff format --check src/losslab tests scripts", default-environment = "cpu" }
+format = { cmd = "ruff format src/losslab tests scripts", default-environment = "cpu" }
+typecheck = { cmd = "mypy src/losslab", default-environment = "cpu" }
+test = { cmd = "pytest tests", default-environment = "cpu" }
+test-unit = { cmd = "pytest tests/unit -v", default-environment = "cpu" }
+test-integration = { cmd = "pytest tests/integration -v -s", default-environment = "cpu" }
+bench-nano-cpu = { cmd = "python scripts/benchmark_parity.py --device cpu --model_sizes nano --batch_size 2 --n_steps 5 --warmup_steps 1 --output_dir results/benchmark/nano-cpu", default-environment = "cpu" }
+bench-cuda12 = { cmd = "python scripts/benchmark_parity.py --device gpu --model_sizes nano,100m,300m --batch_size 1 --n_steps 20 --warmup_steps 5 --peak_flops 9.89e14 --output_dir results/benchmark/cuda12", default-environment = "cuda12" }
+train-nano-cpu = { cmd = "python scripts/train.py --model-size nano --use-synthetic --total-steps 50 --device cpu", default-environment = "cpu" }
+train-nano-cuda12 = { cmd = "python scripts/train.py --model-size nano --use-synthetic --total-steps 200 --device gpu --dtype bfloat16", default-environment = "cuda12" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "A", "C4", "T20", "ARG", "PTH", "ERA"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["losslab"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--cov=src/losslab --cov-report=term-missing -x -v"
+markers = ["slow: marks tests as slow"]

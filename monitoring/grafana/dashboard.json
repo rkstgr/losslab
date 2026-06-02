@@ -1,0 +1,28 @@
+{
+  "dashboard": {
+    "title": "LossLab Training",
+    "panels": [
+      {
+        "title": "Training Loss",
+        "type": "timeseries",
+        "targets": [
+          {"expr": "losslab_train_loss"}
+        ]
+      },
+      {
+        "title": "Tokens/sec",
+        "type": "stat",
+        "targets": [
+          {"expr": "losslab_tokens_per_second"}
+        ]
+      },
+      {
+        "title": "Learning Rate",
+        "type": "timeseries",
+        "targets": [
+          {"expr": "losslab_learning_rate"}
+        ]
+      }
+    ]
+  }
+}
