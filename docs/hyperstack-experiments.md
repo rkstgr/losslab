@@ -99,12 +99,32 @@ Ordered by expected impact. Sources: MaxText (`AI-Hypercomputer/maxtext`,
 `src/maxtext/layers/attention_op.py`) and Levanter/marin
 (`stanford-crfm/levanter`, `src/levanter/layers/attention.py`).
 
-1. **`jax.default_matmul_precision("bfloat16")`** — without it XLA can silently
-   promote bf16 GEMMs to a slower 3-pass path. Cheapest likely win (~5–20%).
-2. **MaxText XLA_FLAGS GPU recipe** — `--xla_gpu_enable_latency_hiding_scheduler=true`,
-   `--xla_gpu_enable_highest_priority_async_stream=true`,
-   `--xla_gpu_enable_while_loop_double_buffering=true`, comm-combine thresholds.
-   (MaxText also disables Triton GEMM on GPU: `--xla_gpu_enable_triton_gemm=false`.)
+### Tested and rejected (H100 PCIe, 2026-06-03)
+
+Items 1 and 2 below were A/B'd via env vars (`JAX_DEFAULT_MATMUL_PRECISION`,
+`XLA_FLAGS`) against the committed baseline. On the clean 100m config (b32, fits
+HBM, cuDNN flash) both **regressed** throughput; stacking them was worst. The 300m
+b8 config was rematerialization-bound (41–46k tok/s noise band) and gave no usable
+signal. Conclusion: **neither is baked in** — baseline is fastest on this hardware.
+
+| Condition | 100m tok/s | 100m MFU |
+|-----------|------------|----------|
+| baseline (committed) | **299,445** | **30.09%** |
+| `JAX_DEFAULT_MATMUL_PRECISION=bfloat16` | 266,607 | 26.79% |
+| MaxText XLA_FLAGS recipe | 266,488 | 26.78% |
+| both | 247,533 | 24.87% |
+
+- ~~**`jax.default_matmul_precision("bfloat16")`**~~ — rejected. Linear layers
+  already pass `dtype=COMPUTE_DTYPE` (bf16), so GEMM inputs/kernels are cast to bf16
+  before the matmul; forcing precision only removed XLA's freedom and cost ~11%.
+- ~~**MaxText XLA_FLAGS GPU recipe**~~ (`--xla_gpu_enable_latency_hiding_scheduler`,
+  `--xla_gpu_enable_highest_priority_async_stream`,
+  `--xla_gpu_enable_while_loop_double_buffering`, `--xla_gpu_enable_triton_gemm=false`)
+  — rejected at single-GPU. These target multi-GPU comm overlap; here they cost ~11%.
+  Revisit on the 8×H100-NVLink path where latency hiding matters.
+
+Still untested (higher ceiling, larger change):
+
 3. **Buffer donation** — `nnx.jit(..., donate_argnums=...)` for optimizer/param
    state to cut HBM traffic.
 4. **Remat policy** — match nanochat's checkpoint granularity (MaxText uses
