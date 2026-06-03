@@ -9,7 +9,7 @@ from losslab.model.embeddings import RotaryEmbedding
 
 def test_attention_output_shape(nano_config):
     rngs = nnx.Rngs(params=0, dropout=1)
-    attn = GroupedQueryAttention(nano_config, rngs=rngs)
+    attn = GroupedQueryAttention(nano_config, layer_idx=0, rngs=rngs)
     B, S, D = 2, 8, nano_config.d_model
     x = jax.random.normal(jax.random.PRNGKey(0), (B, S, D))
     rope = RotaryEmbedding(nano_config.d_head, nano_config.max_seq_len)
@@ -22,7 +22,7 @@ def test_attention_output_shape(nano_config):
 
 def test_gqa_attention(gqa_config):
     rngs = nnx.Rngs(params=0, dropout=1)
-    attn = GroupedQueryAttention(gqa_config, rngs=rngs)
+    attn = GroupedQueryAttention(gqa_config, layer_idx=0, rngs=rngs)
     B, S, D = 2, 8, gqa_config.d_model
     x = jax.random.normal(jax.random.PRNGKey(0), (B, S, D))
     rope = RotaryEmbedding(gqa_config.d_head, gqa_config.max_seq_len)
@@ -35,7 +35,7 @@ def test_gqa_attention(gqa_config):
 def test_attention_causal(nano_config):
     """Verify causal masking: changing future tokens shouldn't affect past outputs."""
     rngs = nnx.Rngs(params=0, dropout=1)
-    attn = GroupedQueryAttention(nano_config, rngs=rngs)
+    attn = GroupedQueryAttention(nano_config, layer_idx=0, rngs=rngs)
     B, S, D = 1, 8, nano_config.d_model
     x1 = jax.random.normal(jax.random.PRNGKey(0), (B, S, D))
     x2 = x1.at[:, 4:, :].set(jax.random.normal(jax.random.PRNGKey(1), (B, 4, D)))

@@ -157,16 +157,27 @@ def _classify_param(path: str) -> str:
 
     # Attention components
     attention_keywords = (
-        "attention", "attn", "q_proj", "k_proj", "v_proj",
-        "out_proj", "qkv_proj",
+        "attention",
+        "attn",
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "out_proj",
+        "qkv_proj",
     )
     if any(kw in path_lower for kw in attention_keywords):
         return "attention"
 
     # Feed-forward components
     ffn_keywords = (
-        "ffn", "feedforward", "gate_proj", "up_proj", "down_proj",
-        "mlp", "fc1", "fc2",
+        "ffn",
+        "feedforward",
+        "gate_proj",
+        "up_proj",
+        "down_proj",
+        "mlp",
+        "fc1",
+        "fc2",
     )
     if any(kw in path_lower for kw in ffn_keywords):
         return "ffn"
@@ -187,33 +198,15 @@ def _classify_param(path: str) -> str:
 def estimate_flops_per_token(cfg: ModelConfig) -> float:
     """Estimate floating-point operations for one forward pass per token.
 
-    Uses the standard approximation for transformer FLOPs, accounting
-    for the model's specific attention layout (MHA vs. GQA/MQA) and
-    feed-forward type (standard MLP vs. gated variants like SwiGLU).
+    This follows upstream nanochat's convention for training MFU:
 
-    Per-layer breakdown (all counts are multiply-accumulate pairs,
-    hence the factor of 2 per matmul):
-
-    **Attention**:
-        - Q projection: ``2 * d_model * (n_heads * d_head)``
-        - K projection: ``2 * d_model * (n_kv_heads * d_head)``
-        - V projection: ``2 * d_model * (n_kv_heads * d_head)``
-        - Attention scores: ``2 * n_heads * d_head * seq_len``
-        - Attention context: ``2 * n_heads * d_head * seq_len``
-        - Output projection: ``2 * (n_heads * d_head) * d_model``
-
-    **FFN** (gated variant, e.g. SwiGLU):
-        - Gate projection: ``2 * d_model * d_ff``
-        - Up projection: ``2 * d_model * d_ff``
-        - Down projection: ``2 * d_ff * d_model``
-        Total: ``3 * 2 * d_model * d_ff``
-
-    **FFN** (standard MLP):
-        - Up projection: ``2 * d_model * d_ff``
-        - Down projection: ``2 * d_ff * d_model``
-        Total: ``2 * 2 * d_model * d_ff``
-
-    **Embedding + LM head**: ``2 * d_model * vocab_size``
+    - each matmul parameter contributes 6 FLOPs/token for forward+backward
+      in :func:`compute_mfu`, so this function returns the 2-FLOP forward
+      equivalent;
+    - token embeddings, value embedding tables, and scalar/smear parameters
+      are excluded from matmul parameter FLOPs;
+    - attention score/context FLOPs are summed per layer and account for the
+      nanochat S/L sliding-window pattern.
 
     Args:
         cfg: Model architecture configuration.
@@ -228,69 +221,75 @@ def estimate_flops_per_token(cfg: ModelConfig) -> float:
         >>> flops > 0
         True
     """
-    d_model = cfg.d_model
-    n_layers = cfg.n_layers
-    n_heads = cfg.n_heads
-    n_kv_heads = cfg.n_kv_heads
-    d_head = cfg.d_head
-    d_ff = cfg.d_ff
-    vocab_size = cfg.vocab_size
-    seq_len = cfg.max_seq_len
+    nparams = _estimate_total_params(cfg)
+    excluded = _estimate_non_matmul_params(cfg)
+    matmul_param_flops = 2 * (nparams - excluded)
+    attn_flops = 0
+    for window_size in cfg.layer_window_sizes():
+        effective_seq = (
+            cfg.max_seq_len if window_size is None else min(window_size, cfg.max_seq_len)
+        )
+        attn_flops += 4 * cfg.n_heads * cfg.d_head * effective_seq
 
-    # -- Per-layer attention FLOPs --
-    # Q projection: d_model -> n_heads * d_head
-    flops_q_proj = 2 * d_model * (n_heads * d_head)
-    # K projection: d_model -> n_kv_heads * d_head
-    flops_k_proj = 2 * d_model * (n_kv_heads * d_head)
-    # V projection: d_model -> n_kv_heads * d_head
-    flops_v_proj = 2 * d_model * (n_kv_heads * d_head)
-    # Attention score computation: each head computes q @ k^T
-    # per token: dot product with all seq_len keys
-    flops_attn_scores = 2 * n_heads * d_head * seq_len
-    # Attention context: weighted sum of values
-    flops_attn_context = 2 * n_heads * d_head * seq_len
-    # Output projection: n_heads * d_head -> d_model
-    flops_out_proj = 2 * (n_heads * d_head) * d_model
-
-    flops_attn_per_layer = (
-        flops_q_proj
-        + flops_k_proj
-        + flops_v_proj
-        + flops_attn_scores
-        + flops_attn_context
-        + flops_out_proj
-    )
-
-    # -- Per-layer FFN FLOPs --
-    # Gated variants (SwiGLU, GeGLU) have 3 projections; standard MLP has 2
-    is_gated = cfg.ffn_type in ("swiglu", "geglu")
-    n_ffn_projections = 3 if is_gated else 2
-    flops_ffn_per_layer = n_ffn_projections * 2 * d_model * d_ff
-
-    # -- Total per-layer FLOPs --
-    flops_per_layer = flops_attn_per_layer + flops_ffn_per_layer
-
-    # -- All layers --
-    flops_all_layers = n_layers * flops_per_layer
-
-    # -- Embedding + LM head (shared or separate) --
-    # Forward pass through embedding lookup is essentially free (gather),
-    # but the LM head matmul costs 2 * d_model * vocab_size per token
-    flops_lm_head = 2 * d_model * vocab_size
-
-    total_flops = float(flops_all_layers + flops_lm_head)
+    total_flops = float(matmul_param_flops + attn_flops)
 
     log.debug(
         "flops_estimate",
-        flops_attn_per_layer=flops_attn_per_layer,
-        flops_ffn_per_layer=flops_ffn_per_layer,
-        flops_per_layer=flops_per_layer,
-        flops_all_layers=flops_all_layers,
-        flops_lm_head=flops_lm_head,
+        nparams=nparams,
+        excluded_non_matmul_params=excluded,
+        matmul_param_flops=matmul_param_flops,
+        attention_flops=attn_flops,
         total_flops_per_token=total_flops,
     )
 
     return total_flops
+
+
+def _estimate_total_params(cfg: ModelConfig) -> int:
+    d = cfg.d_model
+    h = cfg.n_heads
+    kv = cfg.n_kv_heads
+    q = cfg.d_head
+    d_ff = cfg.d_ff if cfg.d_ff is not None else 4 * d
+    vocab = cfg.vocab_size
+
+    wte = vocab * d
+    lm_head = 0 if cfg.tie_embeddings else d * vocab
+
+    attn_per_layer = d * (h * q) + 2 * d * (kv * q) + (h * q) * d
+    if cfg.ffn_type in ("swiglu", "geglu"):
+        ffn_per_layer = 3 * d * d_ff
+    else:
+        ffn_per_layer = 2 * d * d_ff
+    ve_gate_per_layer = cfg.ve_gate_channels * kv
+    transformer = 0
+    for i in range(cfg.n_layers):
+        transformer += attn_per_layer + ffn_per_layer
+        if cfg.has_value_embedding(i):
+            transformer += ve_gate_per_layer
+
+    value_embeds = sum(vocab * (kv * q) for i in range(cfg.n_layers) if cfg.has_value_embedding(i))
+    scalars = 0
+    if cfg.use_per_layer_scalars:
+        scalars += 2 * cfg.n_layers
+    if cfg.use_smear:
+        scalars += cfg.ve_gate_channels * 2 + 2
+
+    return int(wte + lm_head + transformer + value_embeds + scalars)
+
+
+def _estimate_non_matmul_params(cfg: ModelConfig) -> int:
+    excluded = cfg.vocab_size * cfg.d_model
+    excluded += sum(
+        cfg.vocab_size * (cfg.n_kv_heads * cfg.d_head)
+        for i in range(cfg.n_layers)
+        if cfg.has_value_embedding(i)
+    )
+    if cfg.use_per_layer_scalars:
+        excluded += 2 * cfg.n_layers
+    if cfg.use_smear:
+        excluded += cfg.ve_gate_channels * 2 + 2
+    return int(excluded)
 
 
 def estimate_training_flops(
@@ -370,13 +369,9 @@ def compute_mfu(
         True
     """
     if peak_flops <= 0:
-        raise ValueError(
-            f"peak_flops must be positive, got {peak_flops}"
-        )
+        raise ValueError(f"peak_flops must be positive, got {peak_flops}")
     if throughput_tps < 0:
-        raise ValueError(
-            f"throughput_tps must be non-negative, got {throughput_tps}"
-        )
+        raise ValueError(f"throughput_tps must be non-negative, got {throughput_tps}")
 
     # FLOPs per token for training (3x forward: 1x fwd + 2x bwd)
     flops_per_token = 3.0 * estimate_flops_per_token(cfg)
@@ -422,7 +417,12 @@ def format_param_count(counts: dict[str, int]) -> str:
 
     # Display order (total last)
     display_order = [
-        "embedding", "attention", "ffn", "norms", "lm_head", "other",
+        "embedding",
+        "attention",
+        "ffn",
+        "norms",
+        "lm_head",
+        "other",
     ]
 
     for group in display_order:

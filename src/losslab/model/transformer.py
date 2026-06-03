@@ -1,28 +1,14 @@
-"""Decoder-only transformer language model — nanochat-faithful port.
+"""Nanochat decoder-only transformer language model.
 
-Architecture::
+This module mirrors upstream nanochat's ``GPT`` architecture:
 
-    input_ids -> TokenEmbedding -> [TransformerBlock x N] -> RMSNorm -> LM Head -> logits
-
-nanochat-faithful implementation:
-- Parameterless RMSNorm (no gamma)
-- relu² MLP activation
-- QK L2 normalization + 1.2x scale factor
-- Logit softcap (15.0) in attention
-- Per-layer alpha scalars on attention and FFN outputs
-- Smear/Backout causal token mixing
-- Shared value embedding table injected at each block
-- Depth-aware weight initialization (from_depth style)
-- rope_base = 100000
-- Untied input/output embeddings (default)
-
-Weight initialization (nanochat from_depth style):
-    At layer l (0-indexed), the residual projections (out_proj, down_proj)
-    are scaled by 1 / sqrt(2 * (l + 1)). This prevents the residual
-    stream variance from growing with depth, regardless of total n_layers.
-
-    This is more principled than GPT-NeoX's global 1/sqrt(2*n_layers)
-    because it accounts for the actual depth at each layer.
+- token embedding -> parameterless RMSNorm
+- top-level smear before the transformer trunk
+- per-layer residual and x0 lambdas before each block
+- alternating gated value embeddings injected into attention V
+- S/L layer window pattern with final layer forced long
+- halfway residual backout before final RMSNorm
+- untied LM head, fp32 final softcap
 """
 
 from __future__ import annotations
@@ -36,78 +22,110 @@ import structlog
 from flax import nnx
 
 from losslab.config.model_config import ModelConfig
-from losslab.model.embeddings import TokenEmbedding, RotaryEmbedding
-from losslab.model.norms import RMSNorm
+from losslab.core import device as device_lib
 from losslab.model.block import TransformerBlock
+from losslab.model.embeddings import RotaryEmbedding, TokenEmbedding
+from losslab.model.norms import RMSNorm
 from losslab.model.value_embeddings import ValueEmbedding
 
 log = structlog.get_logger(__name__)
 
 
 class TransformerLM(nnx.Module):
-    """Nanochat-faithful decoder-only transformer language model.
-
-    Attributes:
-        cfg: Frozen model configuration.
-        embed: Token embedding layer.
-        rope: Rotary position embedding utility.
-        value_embed: Optional shared value embedding table.
-        layers: Stack of TransformerBlock decoder layers.
-        final_norm: Parameterless RMSNorm before LM head.
-        lm_head: Output linear projection (when tie_embeddings=False).
-    """
+    """Nanochat-faithful decoder-only transformer language model."""
 
     def __init__(self, cfg: ModelConfig, *, rngs: nnx.Rngs) -> None:
-        """Initialize TransformerLM.
-
-        Args:
-            cfg: Model architecture configuration.
-            rngs: Flax NNX RNG container.
-        """
         self.cfg = cfg
+        self.window_sizes = cfg.layer_window_sizes()
 
-        # -- Token embedding ------------------------------------------------
         self.embed = TokenEmbedding(
-            cfg.vocab_size, cfg.d_model, cfg.init_std, rngs=rngs,
+            cfg.vocab_size,
+            cfg.d_model,
+            cfg.init_std,
+            rngs=rngs,
+        )
+        self.input_norm = RMSNorm(cfg.d_model, cfg.norm_eps, rngs=rngs)
+        self.rope = RotaryEmbedding(
+            cfg.d_head,
+            cfg.max_seq_len * cfg.rotary_cache_multiplier,
+            cfg.rope_base,
         )
 
-        # -- Rotary position embedding (no parameters) ----------------------
-        self.rope = RotaryEmbedding(cfg.d_head, cfg.max_seq_len, cfg.rope_base)
-
-        # -- Shared value embedding table -----------------------------------
-        # Single table shared across all layers to keep parameter count bounded.
-        # Blocks receive a reference to this table (not a copy).
+        kv_dim = cfg.n_kv_heads * cfg.d_head
+        init_bound = math.sqrt(3.0) * (cfg.d_model**-0.5)
         if cfg.use_value_embeddings:
-            self.value_embed = ValueEmbedding(
-                cfg.vocab_size, cfg.d_model, rngs=rngs,
+            self.value_embeds = nnx.Dict(
+                {
+                    str(i): ValueEmbedding(
+                        cfg.vocab_size,
+                        kv_dim,
+                        init_bound=init_bound,
+                        rngs=rngs,
+                    )
+                    for i in range(cfg.n_layers)
+                    if cfg.has_value_embedding(i)
+                }
             )
         else:
-            self.value_embed = None  # type: ignore[assignment]
+            self.value_embeds = nnx.Dict({})
 
-        # -- Transformer block stack ----------------------------------------
-        self.layers = nnx.List([
-            TransformerBlock(
-                cfg,
-                layer_idx=i,
-                value_embed=self.value_embed,
+        self.layers = nnx.List(
+            [
+                TransformerBlock(
+                    cfg,
+                    layer_idx=i,
+                    rngs=rngs,
+                )
+                for i in range(cfg.n_layers)
+            ]
+        )
+
+        if cfg.use_per_layer_scalars:
+            if cfg.n_layers == 1:
+                resid = jnp.array([1.15], dtype=jnp.float32)
+                x0 = jnp.array([0.20], dtype=jnp.float32)
+            else:
+                depth = jnp.arange(cfg.n_layers, dtype=jnp.float32)
+                denom = float(cfg.n_layers - 1)
+                resid = 1.15 - (0.10 * depth / denom)
+                x0 = 0.20 - (0.15 * depth / denom)
+            self.resid_lambdas = nnx.Param(resid)
+            self.x0_lambdas = nnx.Param(x0)
+        else:
+            self.resid_lambdas = None  # type: ignore[assignment]
+            self.x0_lambdas = None  # type: ignore[assignment]
+
+        if cfg.use_smear:
+            self.smear_gate = nnx.Linear(
+                cfg.ve_gate_channels * 2,
+                1,
+                dtype=device_lib.COMPUTE_DTYPE,
+                param_dtype=device_lib.PARAM_DTYPE,
+                use_bias=False,
                 rngs=rngs,
             )
-            for i in range(cfg.n_layers)
-        ])
+            self.smear_lambda = nnx.Param(jnp.zeros(()))
+            self.backout_lambda = nnx.Param(jnp.array(0.2, dtype=jnp.float32))
+        else:
+            self.smear_gate = None  # type: ignore[assignment]
+            self.smear_lambda = None  # type: ignore[assignment]
+            self.backout_lambda = None  # type: ignore[assignment]
 
-        # -- Final RMSNorm --------------------------------------------------
         self.final_norm = RMSNorm(cfg.d_model, cfg.norm_eps, rngs=rngs)
 
-        # -- LM head --------------------------------------------------------
         if not cfg.tie_embeddings:
             self.lm_head = nnx.Linear(
-                cfg.d_model, cfg.vocab_size, use_bias=False, rngs=rngs,
+                cfg.d_model,
+                cfg.vocab_size,
+                dtype=device_lib.COMPUTE_DTYPE,
+                param_dtype=device_lib.PARAM_DTYPE,
+                use_bias=False,
+                rngs=rngs,
             )
         else:
             self.lm_head = None  # type: ignore[assignment]
 
-        # -- Depth-aware weight initialization ------------------------------
-        self._init_weights_from_depth()
+        self._init_weights_nanochat(rngs)
 
         log.info(
             "transformer_lm.init",
@@ -118,19 +136,17 @@ class TransformerLM(nnx.Module):
             n_kv_heads=cfg.n_kv_heads,
             d_ff=cfg.d_ff,
             ffn_type=cfg.ffn_type,
+            window_pattern=cfg.window_pattern,
+            window_sizes=self.window_sizes,
             tie_embeddings=cfg.tie_embeddings,
             use_qk_norm=cfg.use_qk_norm,
+            qk_scale_factor=cfg.qk_scale_factor,
             logit_softcap=cfg.logit_softcap,
-            use_value_embeddings=cfg.use_value_embeddings,
+            value_embedding_layers=tuple(self.value_embeds.keys()),
             use_per_layer_scalars=cfg.use_per_layer_scalars,
             use_smear=cfg.use_smear,
-            sliding_window_size=cfg.sliding_window_size,
             rope_base=cfg.rope_base,
         )
-
-    # ------------------------------------------------------------------
-    # Forward pass
-    # ------------------------------------------------------------------
 
     def __call__(
         self,
@@ -139,125 +155,151 @@ class TransformerLM(nnx.Module):
         attention_mask: Optional[jax.Array] = None,
         deterministic: bool = True,
     ) -> Tuple[jax.Array, List[Optional[Tuple[jax.Array, jax.Array]]]]:
-        """Run the full forward pass.
-
-        Args:
-            input_ids: Token IDs ``(batch, seq_len)``.
-            kv_caches: Optional per-layer KV caches for incremental decoding.
-                Each element is ``(k, v)`` or ``None``.
-            attention_mask: Optional boolean/int mask ``(batch, seq_len)``
-                where True/1 marks valid positions.
-            deterministic: When True, disables dropout.
-
-        Returns:
-            Tuple ``(logits, new_kv_caches)`` where logits has shape
-            ``(batch, seq_len, vocab_size)``.
-        """
         B, S = input_ids.shape
 
-        # 1. Token embedding
-        x = self.embed(input_ids)  # [B, S, d_model]
+        x = self.embed(input_ids)
+        x = self.input_norm(x)
 
-        # 2. RoPE frequencies for this sequence length
-        cos, sin = self.rope.get_freqs(S)  # [S, d_head//2]
+        if self.smear_gate is not None and S > 1:
+            gate_width = self.cfg.ve_gate_channels * 2
+            gate = self.smear_lambda.get_value().astype(x.dtype)
+            gate = gate * jax.nn.sigmoid(self.smear_gate(x[:, 1:, :gate_width]))
+            x = jnp.concatenate([x[:, :1], x[:, 1:] + gate * x[:, :-1]], axis=1)
 
-        # 3. Build causal mask
-        causal = jnp.tril(jnp.ones((S, S), dtype=jnp.bool_))
-        mask = causal[None, None, :, :]  # [1, 1, S, S]
+        x0 = x
+        cos, sin = self.rope.get_freqs(S)
 
+        mask = None
         if attention_mask is not None:
-            pad_mask = attention_mask[:, None, None, :]  # [B, 1, 1, S]
-            mask = mask & pad_mask  # [B, 1, S, S]
+            causal = jnp.tril(jnp.ones((S, S), dtype=jnp.bool_))
+            mask = causal[None, None, :, :]
+            pad_mask = attention_mask[:, None, None, :]
+            mask = mask & pad_mask
 
-        # 4. Transformer block stack
         new_kv_caches: list[Optional[Tuple[jax.Array, jax.Array]]] = []
+        backout_layer = self.cfg.n_layers // 2
+        x_backout = None
         for i, layer in enumerate(self.layers):
+            if self.resid_lambdas is not None:
+                resid = self.resid_lambdas.get_value()[i].astype(x.dtype)
+                x0_lambda = self.x0_lambdas.get_value()[i].astype(x.dtype)
+                x = resid * x + x0_lambda * x0
+
+            ve = None
+            key = str(i)
+            if key in self.value_embeds:
+                ve = self.value_embeds[key](input_ids).astype(x.dtype)
+
             cache = kv_caches[i] if kv_caches is not None else None
             x, new_cache = layer(
-                x, cos, sin, mask, cache, deterministic,
-                token_ids=input_ids,   # for value embeddings
+                x,
+                cos,
+                sin,
+                mask,
+                cache,
+                deterministic,
+                value_embed=ve,
+                window_size=self.window_sizes[i],
             )
             new_kv_caches.append(new_cache)
 
-        # 5. Final RMSNorm
-        x = self.final_norm(x)  # [B, S, d_model]
+            if i == backout_layer:
+                x_backout = x
 
-        # 6. LM head
+        if self.backout_lambda is not None and x_backout is not None:
+            x = x - self.backout_lambda.get_value().astype(x.dtype) * x_backout
+
+        x = self.final_norm(x)
+
         if not self.cfg.tie_embeddings:
-            logits = self.lm_head(x)  # [B, S, vocab_size]
+            logits = self.lm_head(x)
         else:
-            logits = self.embed.as_logits(x)  # [B, S, vocab_size]
+            logits = self.embed.as_logits(x)
 
-        # 7. Optional output logit scaling
         if self.cfg.output_logits_scale is not None:
             logits = logits * self.cfg.output_logits_scale
+        if self.cfg.logit_softcap is not None:
+            cap = float(self.cfg.logit_softcap)
+            logits = logits.astype(jnp.float32)
+            logits = cap * jnp.tanh(logits / cap)
 
         return logits, new_kv_caches
 
-    # ------------------------------------------------------------------
-    # Weight initialization — nanochat from_depth style
-    # ------------------------------------------------------------------
+    def _init_weights_nanochat(self, rngs: nnx.Rngs) -> None:
+        """Apply upstream nanochat's initialization scheme."""
+        cfg = self.cfg
+        s = math.sqrt(3.0) * (cfg.d_model**-0.5)
 
-    def _init_weights_from_depth(self) -> None:
-        """Apply nanochat from_depth weight initialization.
+        self.embed.embed.embedding = nnx.Param(
+            jax.random.normal(rngs.params(), (cfg.vocab_size, cfg.d_model)) * 0.8
+        )
+        if self.lm_head is not None:
+            self.lm_head.kernel = nnx.Param(
+                jax.random.normal(rngs.params(), self.lm_head.kernel.get_value().shape) * 0.001
+            )
 
-        Scales residual output projections (attention out_proj and FFN
-        down_proj) at each layer by 1 / sqrt(2 * (layer_idx + 1)).
+        for layer in self.layers:
+            attn = layer.attention
+            attn.q_proj.kernel = nnx.Param(
+                jax.random.uniform(
+                    rngs.params(), attn.q_proj.kernel.get_value().shape, minval=-s, maxval=s
+                )
+            )
+            attn.k_proj.kernel = nnx.Param(
+                jax.random.uniform(
+                    rngs.params(), attn.k_proj.kernel.get_value().shape, minval=-s, maxval=s
+                )
+            )
+            attn.v_proj.kernel = nnx.Param(
+                jax.random.uniform(
+                    rngs.params(), attn.v_proj.kernel.get_value().shape, minval=-s, maxval=s
+                )
+            )
+            attn.out_proj.kernel = nnx.Param(jnp.zeros_like(attn.out_proj.kernel.get_value()))
+            if attn.ve_gate is not None:
+                attn.ve_gate.kernel = nnx.Param(
+                    jax.random.uniform(
+                        rngs.params(),
+                        attn.ve_gate.kernel.get_value().shape,
+                        minval=0.0,
+                        maxval=0.02,
+                    )
+                )
 
-        Rationale:
-            After l layers, the residual stream has accumulated 2*(l+1)
-            additions (one from attention, one from FFN per layer). To
-            keep the variance of the residual stream O(1) at any depth,
-            each addition should contribute O(1/sqrt(2*(l+1))).
-
-            This is strictly more principled than GPT-NeoX's global
-            1/sqrt(2*n_layers) because it adapts to actual depth rather
-            than total depth.
-
-        Effect:
-            Early layers have larger-magnitude residual projections
-            (since the stream is still small). Deep layers have smaller
-            projections to avoid variance blow-up.
-        """
-        for layer_idx, layer in enumerate(self.layers):
-            # Depth-aware scale: 1/sqrt(2*(l+1))
-            depth_scale = 1.0 / math.sqrt(2.0 * (layer_idx + 1))
-
-            if hasattr(layer.attention, "out_proj"):
-                _scale_linear(layer.attention.out_proj, depth_scale)
-
+            if hasattr(layer.ffn, "gate_proj"):
+                layer.ffn.gate_proj.kernel = nnx.Param(
+                    jax.random.uniform(
+                        rngs.params(),
+                        layer.ffn.gate_proj.kernel.get_value().shape,
+                        minval=-s * 0.4,
+                        maxval=s * 0.4,
+                    )
+                )
             if hasattr(layer.ffn, "down_proj"):
-                _scale_linear(layer.ffn.down_proj, depth_scale)
+                layer.ffn.down_proj.kernel = nnx.Param(
+                    jnp.zeros_like(layer.ffn.down_proj.kernel.get_value())
+                )
+
+        for ve in self.value_embeds.values():
+            ve.table = nnx.Param(
+                jax.random.uniform(rngs.params(), ve.table.get_value().shape, minval=-s, maxval=s)
+            )
 
         log.debug(
-            "transformer_lm.init_weights_from_depth",
-            n_layers=self.cfg.n_layers,
-            style="from_depth",
+            "transformer_lm.init_weights_nanochat",
+            n_layers=cfg.n_layers,
+            value_embedding_layers=tuple(self.value_embeds.keys()),
         )
-
-    # ------------------------------------------------------------------
-    # Gradient checkpointing helpers
-    # ------------------------------------------------------------------
 
     def enable_gradient_checkpointing(self) -> None:
-        """Enable gradient checkpointing on all transformer blocks."""
         for layer in self.layers:
             layer.use_remat = True
-        log.info(
-            "transformer_lm.gradient_checkpointing",
-            enabled=True,
-            n_layers=len(self.layers),
-        )
+        log.info("transformer_lm.gradient_checkpointing", enabled=True, n_layers=len(self.layers))
 
     def disable_gradient_checkpointing(self) -> None:
-        """Disable gradient checkpointing on all transformer blocks."""
         for layer in self.layers:
             layer.use_remat = False
-        log.info(
-            "transformer_lm.gradient_checkpointing",
-            enabled=False,
-            n_layers=len(self.layers),
-        )
+        log.info("transformer_lm.gradient_checkpointing", enabled=False, n_layers=len(self.layers))
 
     def __repr__(self) -> str:
         return (
@@ -268,26 +310,8 @@ class TransformerLM(nnx.Module):
             f"  n_heads={self.cfg.n_heads},\n"
             f"  n_kv_heads={self.cfg.n_kv_heads},\n"
             f"  d_ff={self.cfg.d_ff},\n"
+            f"  window_pattern={self.cfg.window_pattern!r},\n"
             f"  ffn_type={self.cfg.ffn_type!r},\n"
-            f"  tie_embeddings={self.cfg.tie_embeddings},\n"
-            f"  use_qk_norm={self.cfg.use_qk_norm},\n"
             f"  logit_softcap={self.cfg.logit_softcap},\n"
-            f"  rope_base={self.cfg.rope_base},\n"
             f")"
         )
-
-
-# ======================================================================
-# Private helpers
-# ======================================================================
-
-
-def _scale_linear(linear: nnx.Linear, scale: float) -> None:
-    """Scale the kernel of an nnx.Linear layer in-place.
-
-    Args:
-        linear: Linear module whose ``kernel`` parameter is multiplied.
-        scale: Multiplicative factor.
-    """
-    if hasattr(linear, "kernel"):
-        linear.kernel = nnx.Param(linear.kernel.get_value() * scale)

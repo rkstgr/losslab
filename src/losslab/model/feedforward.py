@@ -28,6 +28,7 @@ import structlog
 from flax import nnx
 
 from losslab.config.model_config import ModelConfig
+from losslab.core import device as device_lib
 
 log = structlog.get_logger(__name__)
 
@@ -72,7 +73,12 @@ class ReLUSquaredMLP(nnx.Module):
 
         # Expansion: d_model → d_ff
         self.gate_proj = nnx.Linear(
-            cfg.d_model, self.d_ff, use_bias=cfg.use_bias, rngs=rngs
+            cfg.d_model,
+            self.d_ff,
+            dtype=device_lib.COMPUTE_DTYPE,
+            param_dtype=device_lib.PARAM_DTYPE,
+            use_bias=cfg.use_bias,
+            rngs=rngs,
         )
 
         # No up_proj (unlike SwiGLU) — relu² needs only one projection
@@ -80,7 +86,12 @@ class ReLUSquaredMLP(nnx.Module):
 
         # Contraction: d_ff → d_model
         self.down_proj = nnx.Linear(
-            self.d_ff, cfg.d_model, use_bias=cfg.use_bias, rngs=rngs
+            self.d_ff,
+            cfg.d_model,
+            dtype=device_lib.COMPUTE_DTYPE,
+            param_dtype=device_lib.PARAM_DTYPE,
+            use_bias=cfg.use_bias,
+            rngs=rngs,
         )
 
         self.dropout = nnx.Dropout(cfg.dropout_rate, rngs=rngs)
@@ -103,11 +114,11 @@ class ReLUSquaredMLP(nnx.Module):
             Output tensor of shape (batch, seq_len, d_model).
         """
         # Expand and apply relu²: x * relu(x)
-        h = self.gate_proj(x)          # [B, S, d_ff]
-        h = h * jax.nn.relu(h)         # relu²: x * max(0, x) — bf16-safe, no saturation
+        h = self.gate_proj(x)  # [B, S, d_ff]
+        h = h * jax.nn.relu(h)  # relu²: x * max(0, x) — bf16-safe, no saturation
 
         # Contract
-        out = self.down_proj(h)        # [B, S, d_model]
+        out = self.down_proj(h)  # [B, S, d_model]
         return self.dropout(out, deterministic=deterministic)
 
     def __repr__(self) -> str:
@@ -140,17 +151,38 @@ class SwiGLUFFN(nnx.Module):
             raw = int(2.0 / 3.0 * 4 * cfg.d_model)
             self.d_ff = _round_up_to_multiple(raw, 256)
 
-        self.gate_proj = nnx.Linear(cfg.d_model, self.d_ff, use_bias=False, rngs=rngs)
-        self.up_proj = nnx.Linear(cfg.d_model, self.d_ff, use_bias=False, rngs=rngs)
-        self.down_proj = nnx.Linear(self.d_ff, cfg.d_model, use_bias=False, rngs=rngs)
+        self.gate_proj = nnx.Linear(
+            cfg.d_model,
+            self.d_ff,
+            dtype=device_lib.COMPUTE_DTYPE,
+            param_dtype=device_lib.PARAM_DTYPE,
+            use_bias=False,
+            rngs=rngs,
+        )
+        self.up_proj = nnx.Linear(
+            cfg.d_model,
+            self.d_ff,
+            dtype=device_lib.COMPUTE_DTYPE,
+            param_dtype=device_lib.PARAM_DTYPE,
+            use_bias=False,
+            rngs=rngs,
+        )
+        self.down_proj = nnx.Linear(
+            self.d_ff,
+            cfg.d_model,
+            dtype=device_lib.COMPUTE_DTYPE,
+            param_dtype=device_lib.PARAM_DTYPE,
+            use_bias=False,
+            rngs=rngs,
+        )
         self.dropout = nnx.Dropout(cfg.dropout_rate, rngs=rngs)
 
         log.debug("swiglu_ffn.init", d_model=cfg.d_model, d_ff=self.d_ff)
 
     def __call__(self, x: jax.Array, deterministic: bool = True) -> jax.Array:
         gate = jax.nn.silu(self.gate_proj(x))  # [B, S, d_ff]
-        up = self.up_proj(x)                    # [B, S, d_ff]
-        out = self.down_proj(gate * up)         # [B, S, d_model]
+        up = self.up_proj(x)  # [B, S, d_ff]
+        out = self.down_proj(gate * up)  # [B, S, d_model]
         return self.dropout(out, deterministic=deterministic)
 
     def __repr__(self) -> str:
@@ -175,9 +207,30 @@ class GeGLUFFN(nnx.Module):
             raw = int(2.0 / 3.0 * 4 * cfg.d_model)
             self.d_ff = _round_up_to_multiple(raw, 256)
 
-        self.gate_proj = nnx.Linear(cfg.d_model, self.d_ff, use_bias=False, rngs=rngs)
-        self.up_proj = nnx.Linear(cfg.d_model, self.d_ff, use_bias=False, rngs=rngs)
-        self.down_proj = nnx.Linear(self.d_ff, cfg.d_model, use_bias=False, rngs=rngs)
+        self.gate_proj = nnx.Linear(
+            cfg.d_model,
+            self.d_ff,
+            dtype=device_lib.COMPUTE_DTYPE,
+            param_dtype=device_lib.PARAM_DTYPE,
+            use_bias=False,
+            rngs=rngs,
+        )
+        self.up_proj = nnx.Linear(
+            cfg.d_model,
+            self.d_ff,
+            dtype=device_lib.COMPUTE_DTYPE,
+            param_dtype=device_lib.PARAM_DTYPE,
+            use_bias=False,
+            rngs=rngs,
+        )
+        self.down_proj = nnx.Linear(
+            self.d_ff,
+            cfg.d_model,
+            dtype=device_lib.COMPUTE_DTYPE,
+            param_dtype=device_lib.PARAM_DTYPE,
+            use_bias=False,
+            rngs=rngs,
+        )
         self.dropout = nnx.Dropout(cfg.dropout_rate, rngs=rngs)
 
         log.debug("geglu_ffn.init", d_model=cfg.d_model, d_ff=self.d_ff)
@@ -209,11 +262,21 @@ class StandardMLP(nnx.Module):
         self.d_ff = cfg.d_ff if cfg.d_ff is not None else 4 * cfg.d_model
 
         self.gate_proj = nnx.Linear(
-            cfg.d_model, self.d_ff, use_bias=cfg.use_bias, rngs=rngs
+            cfg.d_model,
+            self.d_ff,
+            dtype=device_lib.COMPUTE_DTYPE,
+            param_dtype=device_lib.PARAM_DTYPE,
+            use_bias=cfg.use_bias,
+            rngs=rngs,
         )
         self.up_proj = None  # type: ignore[assignment]
         self.down_proj = nnx.Linear(
-            self.d_ff, cfg.d_model, use_bias=cfg.use_bias, rngs=rngs
+            self.d_ff,
+            cfg.d_model,
+            dtype=device_lib.COMPUTE_DTYPE,
+            param_dtype=device_lib.PARAM_DTYPE,
+            use_bias=cfg.use_bias,
+            rngs=rngs,
         )
         self.dropout = nnx.Dropout(cfg.dropout_rate, rngs=rngs)
 
@@ -221,7 +284,7 @@ class StandardMLP(nnx.Module):
 
     def __call__(self, x: jax.Array, deterministic: bool = True) -> jax.Array:
         hidden = jax.nn.gelu(self.gate_proj(x))  # [B, S, d_ff]
-        out = self.down_proj(hidden)              # [B, S, d_model]
+        out = self.down_proj(hidden)  # [B, S, d_model]
         return self.dropout(out, deterministic=deterministic)
 
     def __repr__(self) -> str:

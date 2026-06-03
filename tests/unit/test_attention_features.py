@@ -1,10 +1,10 @@
 """Unit tests for nanochat attention extensions.
 
 Tests:
-1. QK normalization: Q and K are L2-normalized before scores
-2. Logit softcap: scores bounded to [-cap, cap] before softmax
+1. QK normalization: Q and K are RMS-normalized after RoPE
+2. Optional attention-score softcap: scores bounded to [-cap, cap] before softmax
 3. Sliding window: tokens only attend within window + global tokens
-4. Attention scale: 1.2 / sqrt(d_head) instead of 1 / sqrt(d_head)
+4. Attention scale: standard 1/sqrt(d_head), with qk_scale_factor applied to Q and K
 5. Output shape and finiteness with all features
 """
 
@@ -17,7 +17,10 @@ from flax import nnx
 
 from losslab.config import ModelConfig
 from losslab.model.attention import (
-    GroupedQueryAttention, _l2_normalize, _build_sliding_window_mask
+    GroupedQueryAttention,
+    _build_sliding_window_mask,
+    _l2_normalize,
+    _rms_normalize,
 )
 from losslab.model.embeddings import RotaryEmbedding
 
@@ -26,6 +29,7 @@ from losslab.model.embeddings import RotaryEmbedding
 # Shared helpers
 # ---------------------------------------------------------------------------
 
+
 def _make_mask(seq_len: int) -> jax.Array:
     """Standard causal mask."""
     causal = jnp.tril(jnp.ones((seq_len, seq_len), dtype=jnp.bool_))
@@ -33,24 +37,40 @@ def _make_mask(seq_len: int) -> jax.Array:
 
 
 def _make_cfg(
-    d_model=64, n_heads=4, n_kv_heads=4,
-    use_qk_norm=True, logit_softcap=30.0,
-    sliding_window_size=None, n_global_tokens=1,
+    d_model=64,
+    n_heads=4,
+    n_kv_heads=4,
+    use_qk_norm=True,
+    logit_softcap=30.0,
+    sliding_window_size=None,
+    n_global_tokens=1,
     qk_scale_factor=1.2,
 ) -> ModelConfig:
     return ModelConfig(
-        vocab_size=256, d_model=d_model, n_heads=n_heads, n_kv_heads=n_kv_heads,
-        n_layers=1, d_ff=256, max_seq_len=32,
-        use_qk_norm=use_qk_norm, qk_scale_factor=qk_scale_factor,
-        logit_softcap=logit_softcap,
-        sliding_window_size=sliding_window_size, n_global_tokens=n_global_tokens,
-        use_value_embeddings=False, use_per_layer_scalars=False, use_smear=False,
+        vocab_size=256,
+        d_model=d_model,
+        n_heads=n_heads,
+        n_kv_heads=n_kv_heads,
+        n_layers=1,
+        d_ff=256,
+        max_seq_len=32,
+        use_qk_norm=use_qk_norm,
+        qk_scale_factor=qk_scale_factor,
+        logit_softcap=None,
+        attention_logit_softcap=logit_softcap,
+        sliding_window_size=sliding_window_size,
+        n_global_tokens=n_global_tokens,
+        use_value_embeddings=False,
+        use_per_layer_scalars=False,
+        use_smear=False,
+        window_pattern=None,
     )
 
 
 # ---------------------------------------------------------------------------
 # L2 normalization helper
 # ---------------------------------------------------------------------------
+
 
 class TestL2Normalize:
     def test_unit_norm(self):
@@ -67,9 +87,19 @@ class TestL2Normalize:
         assert not jnp.any(jnp.isnan(out))
 
 
+class TestRMSNormalize:
+    def test_unit_rms(self):
+        """RMS-normalized vectors have unit RMS."""
+        x = jnp.array([[3.0, 4.0], [1.0, 0.0], [0.0, 2.0]])
+        out = _rms_normalize(x)
+        rms = jnp.sqrt(jnp.mean(jnp.square(out.astype(jnp.float32)), axis=-1))
+        np.testing.assert_allclose(np.array(rms), np.ones(3), atol=1e-5)
+
+
 # ---------------------------------------------------------------------------
 # Sliding window mask
 # ---------------------------------------------------------------------------
+
 
 class TestSlidingWindowMask:
     def test_shape(self):
@@ -112,11 +142,12 @@ class TestSlidingWindowMask:
 # QK normalization in attention
 # ---------------------------------------------------------------------------
 
+
 class TestQKNorm:
     def test_attention_with_qk_norm(self):
         """Attention with QK norm should produce finite output."""
         cfg = _make_cfg(use_qk_norm=True)
-        attn = GroupedQueryAttention(cfg, rngs=nnx.Rngs(0))
+        attn = GroupedQueryAttention(cfg, layer_idx=0, rngs=nnx.Rngs(0))
         rope = RotaryEmbedding(cfg.d_head, cfg.max_seq_len, cfg.rope_base)
 
         x = jax.random.normal(jax.random.PRNGKey(0), (2, 8, 64))
@@ -130,7 +161,7 @@ class TestQKNorm:
     def test_attention_without_qk_norm(self):
         """Attention without QK norm (ablation) should also be finite."""
         cfg = _make_cfg(use_qk_norm=False, logit_softcap=None)
-        attn = GroupedQueryAttention(cfg, rngs=nnx.Rngs(0))
+        attn = GroupedQueryAttention(cfg, layer_idx=0, rngs=nnx.Rngs(0))
         rope = RotaryEmbedding(cfg.d_head, cfg.max_seq_len, cfg.rope_base)
 
         x = jax.random.normal(jax.random.PRNGKey(1), (2, 8, 64))
@@ -145,12 +176,13 @@ class TestQKNorm:
 # Logit softcap
 # ---------------------------------------------------------------------------
 
+
 class TestLogitSoftcap:
     def test_softcap_bounds_logits(self):
         """Scores after softcap should be in (-cap, cap)."""
         # Create very large inputs to force large scores before cap
         cfg = _make_cfg(use_qk_norm=False, logit_softcap=30.0)
-        attn = GroupedQueryAttention(cfg, rngs=nnx.Rngs(0))
+        attn = GroupedQueryAttention(cfg, layer_idx=0, rngs=nnx.Rngs(0))
         rope = RotaryEmbedding(cfg.d_head, cfg.max_seq_len, cfg.rope_base)
 
         # Large inputs → large dot products before softcap
@@ -182,26 +214,29 @@ class TestLogitSoftcap:
 # Attention scale
 # ---------------------------------------------------------------------------
 
+
 class TestAttentionScale:
     def test_scale_value(self):
-        """Attention scale should be qk_scale_factor / sqrt(d_head)."""
+        """Attention scale should remain standard; qk_scale_factor is on Q/K."""
         cfg = _make_cfg(qk_scale_factor=1.2)
-        attn = GroupedQueryAttention(cfg, rngs=nnx.Rngs(0))
-        expected = 1.2 / math.sqrt(cfg.d_head)
+        attn = GroupedQueryAttention(cfg, layer_idx=0, rngs=nnx.Rngs(0))
+        expected = 1.0 / math.sqrt(cfg.d_head)
         assert abs(attn.attn_scale - expected) < 1e-7, (
             f"Scale {attn.attn_scale} != expected {expected}"
         )
+        assert attn.qk_scale_factor == pytest.approx(1.2)
 
 
 # ---------------------------------------------------------------------------
 # Full forward pass regression
 # ---------------------------------------------------------------------------
 
+
 class TestAttentionForwardPass:
     def test_all_features_shape(self):
         """Full nanochat attention (QK norm + softcap) output shape."""
         cfg = _make_cfg(use_qk_norm=True, logit_softcap=30.0)
-        attn = GroupedQueryAttention(cfg, rngs=nnx.Rngs(0))
+        attn = GroupedQueryAttention(cfg, layer_idx=0, rngs=nnx.Rngs(0))
         rope = RotaryEmbedding(cfg.d_head, cfg.max_seq_len, cfg.rope_base)
 
         B, S = 3, 16
@@ -217,7 +252,7 @@ class TestAttentionForwardPass:
     def test_sliding_window_shape(self):
         """Sliding window attention should produce correct output shape."""
         cfg = _make_cfg(sliding_window_size=4, n_global_tokens=1)
-        attn = GroupedQueryAttention(cfg, rngs=nnx.Rngs(0))
+        attn = GroupedQueryAttention(cfg, layer_idx=0, rngs=nnx.Rngs(0))
         rope = RotaryEmbedding(cfg.d_head, cfg.max_seq_len, cfg.rope_base)
 
         B, S = 2, 16
@@ -225,14 +260,14 @@ class TestAttentionForwardPass:
         cos, sin = rope.get_freqs(S)
         mask = _make_mask(S)
 
-        out, _ = attn(x, cos, sin, mask)
+        out, _ = attn(x, cos, sin, mask, window_size=4)
         assert out.shape == (B, S, 64)
         assert jnp.isfinite(out).all()
 
     def test_bfloat16_stable(self):
         """All features should be stable in bfloat16."""
         cfg = _make_cfg(use_qk_norm=True, logit_softcap=30.0)
-        attn = GroupedQueryAttention(cfg, rngs=nnx.Rngs(0))
+        attn = GroupedQueryAttention(cfg, layer_idx=0, rngs=nnx.Rngs(0))
         rope = RotaryEmbedding(cfg.d_head, cfg.max_seq_len, cfg.rope_base)
 
         B, S = 2, 8

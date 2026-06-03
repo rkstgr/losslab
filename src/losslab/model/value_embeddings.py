@@ -1,23 +1,22 @@
 """Per-token value embeddings for nanochat-faithful implementation.
 
 Value embeddings provide each token with a learned residual vector that is
-independent of context. This is distinct from input embeddings (which are
-consumed at the bottom of the stack) — value embeddings inject a
-token-specific bias directly into the attention output at each layer.
+independent of context. In nanochat, alternating layers use a value embedding
+with KV dimensionality; a small input-dependent gate injects it into the V
+projection before attention.
 
 Mechanism::
 
-    # During attention output in each TransformerBlock:
-    v_embed = value_embedding_table[token_ids]   # [B, S, d_model]
-    attn_output = attn_output + v_embed          # residual injection
+    ve = value_embedding_table[token_ids]        # [B, S, n_kv_heads * d_head]
+    v = v + gate(x) * ve                         # before attention
 
 Design rationale:
 - Attention already computes value vectors (v_proj) that are contextually
   mixed. But value embeddings bypass the attention mechanism entirely and
   add a per-token bias that is always present regardless of context.
 - This is analogous to "position-free static knowledge" per token.
-- Initialization: near-zero (uniform[-eps, eps]) so that at the start of
-  training the model behaves identically to one without value embeddings.
+    - Initialization: nanochat uses the same uniform scale as V projections.
+      The default constructor keeps a near-zero mode for small legacy tests.
 
 References:
     - nanochat architecture (conditional memory / value bias)
@@ -52,6 +51,7 @@ class ValueEmbedding(nnx.Module):
         vocab_size: int,
         d_model: int,
         init_scale: float = 1e-4,
+        init_bound: float | None = None,
         *,
         rngs: nnx.Rngs,
     ) -> None:
@@ -60,8 +60,10 @@ class ValueEmbedding(nnx.Module):
         Args:
             vocab_size: Vocabulary size.
             d_model: Embedding / hidden dimension.
-            init_scale: Std for initialization. Very small (1e-4) so that
-                value embeddings start as a near-zero perturbation.
+            init_scale: Std for normal initialization. Very small (1e-4) by
+                default so legacy tests start as a near-zero perturbation.
+            init_bound: If provided, initialize uniformly in
+                ``[-init_bound, init_bound]``. nanochat uses this mode.
             rngs: Flax NNX RNG container.
         """
         if vocab_size <= 0:
@@ -72,18 +74,20 @@ class ValueEmbedding(nnx.Module):
         self.vocab_size = vocab_size
         self.d_model = d_model
 
-        # Initialize near zero — value embeddings start as no-ops and
-        # grow as needed during training.
         key = rngs.params()
-        self.table = nnx.Param(
-            jax.random.normal(key, (vocab_size, d_model)) * init_scale
-        )  # [vocab_size, d_model]
+        shape = (vocab_size, d_model)
+        if init_bound is not None:
+            values = jax.random.uniform(key, shape, minval=-init_bound, maxval=init_bound)
+        else:
+            values = jax.random.normal(key, shape) * init_scale
+        self.table = nnx.Param(values)  # [vocab_size, d_model]
 
         log.debug(
             "value_embedding.init",
             vocab_size=vocab_size,
             d_model=d_model,
             init_scale=init_scale,
+            init_bound=init_bound,
         )
 
     def __call__(self, token_ids: jax.Array) -> jax.Array:

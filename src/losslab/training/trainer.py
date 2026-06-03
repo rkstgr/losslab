@@ -31,6 +31,25 @@ DTYPE_MAP = {
     "float16": jnp.float16,
 }
 
+ANSI = {
+    "label": "\033[36m",
+    "value": "\033[32m",
+    "muted": "\033[2m",
+    "reset": "\033[0m",
+}
+
+
+def _color(text: str, role: str) -> str:
+    return f"{ANSI[role]}{text}{ANSI['reset']}"
+
+
+def _metric(label: str, value: str) -> str:
+    return f"{_color(label, 'label')}={_color(value, 'value')}"
+
+
+def _metric_muted(label: str, value: str) -> str:
+    return f"{_color(label, 'label')}={_color(value, 'muted')}"
+
 
 class Trainer:
     """Enterprise-grade training loop for TransformerLM.
@@ -321,45 +340,56 @@ class Trainer:
             tokens_in_step = int(metrics.get("n_tokens", 0))
             self.total_tokens_seen += tokens_in_step
             tokens_per_sec = tokens_in_step / max(step_time, 1e-6)
-            mfu = (
-                compute_mfu(tokens_per_sec, self.model_cfg, self.train_cfg.peak_flops)
-                if self.train_cfg.peak_flops is not None
-                else 0.0
-            )
+            mfu = None
+            if self.train_cfg.peak_flops is not None:
+                mfu = compute_mfu(tokens_per_sec, self.model_cfg, self.train_cfg.peak_flops)
             step_metrics = {
                 "train/loss": metrics["loss"],
                 "train/ce_loss": metrics["ce_loss"],
                 "train/z_loss": metrics["z_loss"],
                 "train/grad_norm": metrics["grad_norm"],
                 "train/tokens_per_sec": tokens_per_sec,
-                "train/mfu": mfu,
                 "train/step_time_ms": step_time * 1000,
                 "train/n_tokens": tokens_in_step,
                 "train/tokens_seen": self.total_tokens_seen,
             }
+            if mfu is not None:
+                step_metrics["train/mfu"] = mfu
 
             # Log metrics
             if step % self.train_cfg.log_every_steps == 0:
+                loss_s = f"{metrics['loss']:>8.4f}"
+                grad_norm_s = f"{metrics['grad_norm']:>8.4f}"
+                tokens_per_sec_s = f"{tokens_per_sec:>10.0f}"
+                step_time_ms_s = f"{step_time * 1000:>9.1f}"
+                mfu_metric = (
+                    _metric("mfu", f"{mfu * 100:>7.2f}%")
+                    if mfu is not None
+                    else _metric_muted("mfu", "    n/a")
+                )
                 logger.info(
                     "train_step "
-                    f"step={step:>6d} "
-                    f"loss={metrics['loss']:>8.4f} "
-                    f"grad_norm={metrics['grad_norm']:>8.4f} "
-                    f"tok/sec={tokens_per_sec:>10.0f} "
-                    f"mfu={mfu * 100:>7.2f}% "
-                    f"dt_ms={step_time * 1000:>9.1f}"
+                    f"{_metric('step', f'{step:>6d}')} "
+                    f"{_metric('loss', loss_s)} "
+                    f"{_metric('grad_norm', grad_norm_s)} "
+                    f"{_metric('tok/sec', tokens_per_sec_s)} "
+                    f"{mfu_metric} "
+                    f"{_metric('dt_ms', step_time_ms_s)}"
                 )
                 self._log_wandb(step_metrics, step=step)
 
             # Evaluate
             if self.val_loader and step > 0 and step % self.train_cfg.eval_every_steps == 0:
                 val_metrics = self.evaluate()
+                val_loss_s = f"{val_metrics.get('val_loss', float('inf')):>8.4f}"
+                val_ppl_s = f"{val_metrics.get('val_ppl', float('inf')):>10.4f}"
+                val_bpb_s = f"{val_metrics.get('val_bpb', float('inf')):>8.4f}"
                 logger.info(
                     "eval "
-                    f"step={step:>6d} "
-                    f"val_loss={val_metrics.get('val_loss', float('inf')):>8.4f} "
-                    f"val_ppl={val_metrics.get('val_ppl', float('inf')):>10.4f} "
-                    f"val_bpb={val_metrics.get('val_bpb', float('inf')):>8.4f}"
+                    f"{_metric('step', f'{step:>6d}')} "
+                    f"{_metric('val_loss', val_loss_s)} "
+                    f"{_metric('val_ppl', val_ppl_s)} "
+                    f"{_metric('val_bpb', val_bpb_s)}"
                 )
                 self._log_wandb(
                     {

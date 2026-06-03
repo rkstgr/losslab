@@ -34,8 +34,20 @@ from losslab.training.loss import cross_entropy_loss
 
 logger = structlog.get_logger()
 
-# RTX 3050 FP32 peak ~9 TFLOPS; override with --peak_flops
-_DEFAULT_PEAK_FLOPS = 9.0e12
+# H100 SXM bf16 dense peak (matches nanochat's get_peak_flops). Override with
+# --peak_flops for other hardware (e.g. RTX 3050 fp32 ~9e12, A100 bf16 ~312e12).
+_DEFAULT_PEAK_FLOPS = 989.0e12
+
+
+def _git_commit() -> str:
+    import subprocess
+
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL
+        ).decode().strip()
+    except Exception:
+        return "unknown"
 
 
 def _benchmark_throughput(
@@ -79,17 +91,21 @@ def _benchmark_throughput(
         ids = jax.random.randint(k, (batch_size, model_cfg.max_seq_len + 1), 0, model_cfg.vocab_size)
         return {"input_ids": ids[:, :-1], "labels": ids[:, 1:]}
 
-    # Warmup
-    for _ in range(warmup_steps):
-        batch = make_batch()
-        loss = train_step(model, optimizer, batch)
+    # First step pays JIT compilation — time it separately.
+    compile_start = time.perf_counter()
+    loss = train_step(model, optimizer, make_batch())
+    jax.block_until_ready(loss)
+    compile_time = time.perf_counter() - compile_start
+
+    # Remaining warmup (steady-state, not timed)
+    for _ in range(max(warmup_steps - 1, 0)):
+        loss = train_step(model, optimizer, make_batch())
     jax.block_until_ready(loss)
 
-    # Timed run
+    # Timed steady-state run
     start = time.perf_counter()
     for _ in range(n_steps):
-        batch = make_batch()
-        loss = train_step(model, optimizer, batch)
+        loss = train_step(model, optimizer, make_batch())
     jax.block_until_ready(loss)
     elapsed = time.perf_counter() - start
 
@@ -112,8 +128,10 @@ def _benchmark_throughput(
         "seq_len": model_cfg.max_seq_len,
         "n_steps": n_steps,
         "wall_time_s": round(elapsed, 3),
+        "compile_time_s": round(compile_time, 3),
         "tokens_per_second": round(tps, 1),
         "flops_per_token": flops_per_token,
+        "peak_flops": peak_flops,
         "mfu": round(mfu, 4),
         "final_loss": float(loss),
     }
@@ -128,8 +146,8 @@ def _write_markdown_summary(results: list[dict], output_dir: Path, dev_info: dic
         for k, v in dev_info.items():
             f.write(f"- {k}: {v}\n")
         f.write("\n## Throughput\n\n")
-        f.write("| Scale | Shape | Params | Seq Len | Batch | Tok/s | MFU | Wall (s) |\n")
-        f.write("|-------|-------|--------|---------|-------|-------|-----|----------|\n")
+        f.write("| Scale | Shape | Params | Seq Len | Batch | Tok/s | MFU | Wall (s) | Compile (s) |\n")
+        f.write("|-------|-------|--------|---------|-------|-------|-----|----------|-------------|\n")
         for r in results:
             params = r["n_params"]
             if params >= 1e6:
@@ -141,7 +159,7 @@ def _write_markdown_summary(results: list[dict], output_dir: Path, dev_info: dic
             f.write(
                 f"| {r['scale']} | {r['shape']} | {params_str} | {r['seq_len']} | "
                 f"{r['batch_size']} | {r['tokens_per_second']:,.0f} | "
-                f"{r['mfu']:.2%} | {r['wall_time_s']:.1f} |\n"
+                f"{r['mfu']:.2%} | {r['wall_time_s']:.1f} | {r.get('compile_time_s', 0):.1f} |\n"
             )
     return md_path
 
@@ -206,6 +224,8 @@ def main() -> None:
 
     setup_device(args.device)
     dev_info = device_info()
+    dev_info["git_commit"] = _git_commit()
+    dev_info["peak_flops"] = args.peak_flops
     logger.info("benchmark_start", **dev_info)
 
     output_dir = Path(args.output_dir)

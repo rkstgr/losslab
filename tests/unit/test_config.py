@@ -1,4 +1,5 @@
 """Tests for ModelConfig and TrainingConfig: validation, presets, serialization."""
+
 from __future__ import annotations
 import pytest
 from pydantic import ValidationError
@@ -10,6 +11,7 @@ from losslab.config.data_config import DataConfig
 # ---------------------------------------------------------------------------
 # ModelConfig
 # ---------------------------------------------------------------------------
+
 
 class TestModelConfigDefaults:
     def test_instantiates_with_defaults(self):
@@ -32,11 +34,14 @@ class TestModelConfigDefaults:
         assert cfg.ffn_type == "relu2"
         assert cfg.use_qk_norm is True
         assert cfg.logit_softcap == pytest.approx(15.0)
+        assert cfg.attention_logit_softcap is None
         assert cfg.rope_base == pytest.approx(100_000.0)
         assert cfg.tie_embeddings is False
         assert cfg.use_value_embeddings is True
         assert cfg.use_per_layer_scalars is True
         assert cfg.use_smear is True
+        assert cfg.window_pattern == "SSSL"
+        assert cfg.n_global_tokens == 0
 
 
 class TestModelConfigValidation:
@@ -56,13 +61,54 @@ class TestModelConfigValidation:
 
 
 class TestModelConfigPresets:
-    @pytest.mark.parametrize("size", ["nano", "100m", "300m", "small", "medium"])
+    @pytest.mark.parametrize(
+        "size", ["nano", "100m", "300m", "nanochat-d12", "d12", "small", "medium"]
+    )
     def test_for_scale_returns_valid_config(self, size):
         cfg = ModelConfig.for_scale(size)
         assert isinstance(cfg, ModelConfig)
         assert cfg.d_model > 0
         assert cfg.n_layers > 0
         assert cfg.n_heads > 0
+
+    def test_nanochat_d12_matches_upstream_shape(self):
+        cfg = ModelConfig.for_scale("nanochat-d12")
+        assert cfg.vocab_size == 32768
+        assert cfg.max_seq_len == 2048
+        assert cfg.n_layers == 12
+        assert cfg.n_heads == 6
+        assert cfg.n_kv_heads == 6
+        assert cfg.d_model == 768
+        assert cfg.d_head == 128
+        assert cfg.window_pattern == "SSSL"
+        assert cfg.layer_window_sizes() == (
+            512,
+            512,
+            512,
+            None,
+            512,
+            512,
+            512,
+            None,
+            512,
+            512,
+            512,
+            None,
+        )
+        assert [cfg.has_value_embedding(i) for i in range(cfg.n_layers)] == [
+            False,
+            True,
+            False,
+            True,
+            False,
+            True,
+            False,
+            True,
+            False,
+            True,
+            False,
+            True,
+        ]
 
     def test_larger_scale_has_more_params(self):
         from losslab.model.transformer import TransformerLM
@@ -103,6 +149,7 @@ class TestModelConfigSerialization:
 # ---------------------------------------------------------------------------
 # TrainingConfig
 # ---------------------------------------------------------------------------
+
 
 class TestTrainingConfigDefaults:
     def test_instantiates(self):
@@ -150,9 +197,7 @@ class TestComputeTotalSteps:
             TrainingConfig.compute_total_steps(0, 256, 8)
 
     def test_for_scale_experiment(self):
-        cfg = TrainingConfig.for_scale_experiment(
-            token_budget=500_000, seq_len=128, batch_size=16
-        )
+        cfg = TrainingConfig.for_scale_experiment(token_budget=500_000, seq_len=128, batch_size=16)
         assert isinstance(cfg, TrainingConfig)
         assert cfg.total_steps > 0
         assert cfg.warmup_steps >= 100
@@ -162,8 +207,7 @@ class TestTrainingConfigSerialization:
     def test_model_dump_round_trip(self):
         cfg = TrainingConfig(batch_size=16, optimizer="adamw")
         d = cfg.model_dump()
-        cfg2 = TrainingConfig(**{k: v for k, v in d.items()
-                                  if k != "effective_batch_size"})
+        cfg2 = TrainingConfig(**{k: v for k, v in d.items() if k != "effective_batch_size"})
         assert cfg2.batch_size == cfg.batch_size
         assert cfg2.optimizer == cfg.optimizer
 
@@ -171,6 +215,7 @@ class TestTrainingConfigSerialization:
 # ---------------------------------------------------------------------------
 # DataConfig
 # ---------------------------------------------------------------------------
+
 
 class TestDataConfig:
     def test_instantiates(self):

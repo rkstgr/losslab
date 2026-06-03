@@ -21,6 +21,8 @@ import jax.numpy as jnp
 import structlog
 from flax import nnx
 
+from losslab.core import device as device_lib
+
 log = structlog.get_logger(__name__)
 
 
@@ -63,13 +65,9 @@ class TokenEmbedding(nnx.Module):
             ValueError: If *vocab_size* or *d_model* is not positive.
         """
         if vocab_size <= 0:
-            raise ValueError(
-                f"vocab_size must be positive, got {vocab_size}"
-            )
+            raise ValueError(f"vocab_size must be positive, got {vocab_size}")
         if d_model <= 0:
-            raise ValueError(
-                f"d_model must be positive, got {d_model}"
-            )
+            raise ValueError(f"d_model must be positive, got {d_model}")
 
         self.vocab_size = vocab_size
         self.d_model = d_model
@@ -78,6 +76,8 @@ class TokenEmbedding(nnx.Module):
         self.embed = nnx.Embed(
             num_embeddings=vocab_size,
             features=d_model,
+            dtype=device_lib.COMPUTE_DTYPE,
+            param_dtype=device_lib.PARAM_DTYPE,
             rngs=rngs,
         )
 
@@ -85,10 +85,7 @@ class TokenEmbedding(nnx.Module):
         if init_std != 0.02:
             key = rngs.params()
             self.embed.embedding = nnx.Param(
-                jax.random.truncated_normal(
-                    key, -2.0, 2.0, shape=(vocab_size, d_model)
-                )
-                * init_std
+                jax.random.truncated_normal(key, -2.0, 2.0, shape=(vocab_size, d_model)) * init_std
             )  # [vocab_size, d_model]
 
         log.debug(
@@ -131,10 +128,7 @@ class TokenEmbedding(nnx.Module):
         return logits
 
     def __repr__(self) -> str:
-        return (
-            f"TokenEmbedding(vocab_size={self.vocab_size}, "
-            f"d_model={self.d_model})"
-        )
+        return f"TokenEmbedding(vocab_size={self.vocab_size}, d_model={self.d_model})"
 
 
 # ---------------------------------------------------------------------------
@@ -155,7 +149,7 @@ class RotaryEmbedding:
     .. code-block:: text
 
         x1, x2 = x[..., :d//2], x[..., d//2:]
-        rotated = concat([x1*cos - x2*sin, x1*sin + x2*cos], axis=-1)
+        rotated = concat([x1*cos + x2*sin, x2*cos - x1*sin], axis=-1)
 
     Attributes:
         d_head: Dimensionality of each attention head.
@@ -186,22 +180,16 @@ class RotaryEmbedding:
                 *max_seq_len* is not positive.
         """
         if d_head <= 0 or d_head % 2 != 0:
-            raise ValueError(
-                f"d_head must be a positive even integer, got {d_head}"
-            )
+            raise ValueError(f"d_head must be a positive even integer, got {d_head}")
         if max_seq_len <= 0:
-            raise ValueError(
-                f"max_seq_len must be positive, got {max_seq_len}"
-            )
+            raise ValueError(f"max_seq_len must be positive, got {max_seq_len}")
 
         self.d_head = d_head
         self.max_seq_len = max_seq_len
         self.base = base
 
         # Precompute and store cos/sin tables
-        self.cos_table, self.sin_table = self.precompute_freqs(
-            d_head, max_seq_len, base
-        )
+        self.cos_table, self.sin_table = self.precompute_freqs(d_head, max_seq_len, base)
 
         log.debug(
             "rotary_embedding.init",
@@ -234,9 +222,7 @@ class RotaryEmbedding:
         # Compute inverse frequencies: theta_i = 1 / (base^(2i / d_head))
         # for i in [0, 1, ..., half_d - 1]
         freq_indices = jnp.arange(0, half_d, dtype=jnp.float32)  # [half_d]
-        inv_freq = 1.0 / (
-            base ** (2.0 * freq_indices / d_head)
-        )  # [half_d]
+        inv_freq = 1.0 / (base ** (2.0 * freq_indices / d_head))  # [half_d]
 
         # Position indices
         positions = jnp.arange(0, max_seq_len, dtype=jnp.float32)  # [max_seq_len]
@@ -323,9 +309,10 @@ class RotaryEmbedding:
         cos = cos[None, None, :, :]  # [1, 1, seq_len, half_d]
         sin = sin[None, None, :, :]  # [1, 1, seq_len, half_d]
 
-        # Apply rotation
-        rotated_x1 = x1 * cos - x2 * sin  # [batch, n_heads, seq_len, half_d]
-        rotated_x2 = x1 * sin + x2 * cos  # [batch, n_heads, seq_len, half_d]
+        # Apply rotation (nanochat convention: y1 = x1·cos + x2·sin,
+        # y2 = -x1·sin + x2·cos — see nanochat gpt.apply_rotary_emb).
+        rotated_x1 = x1 * cos + x2 * sin  # [batch, n_heads, seq_len, half_d]
+        rotated_x2 = x2 * cos - x1 * sin  # [batch, n_heads, seq_len, half_d]
 
         # Concatenate halves back together
         rotated = jnp.concatenate(

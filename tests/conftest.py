@@ -30,10 +30,10 @@ def nano_config() -> ModelConfig:
         dropout_rate=0.0,
         norm_eps=1e-6,
         norm_type="rmsnorm",
-        ffn_type="relu2",         # nanochat default
+        ffn_type="relu2",  # nanochat default
         pos_encoding="rope",
-        rope_base=100_000.0,      # nanochat default
-        tie_embeddings=False,     # nanochat default
+        rope_base=100_000.0,  # nanochat default
+        tie_embeddings=False,  # nanochat default
         use_bias=False,
         init_std=0.02,
         use_qk_norm=True,
@@ -42,6 +42,7 @@ def nano_config() -> ModelConfig:
         use_value_embeddings=True,
         use_per_layer_scalars=True,
         use_smear=True,
+        window_pattern="SSSL",
         sliding_window_size=None,
     )
 
@@ -66,6 +67,7 @@ def ablation_config() -> ModelConfig:
         use_value_embeddings=False,
         use_per_layer_scalars=False,
         use_smear=False,
+        window_pattern=None,
     )
 
 
@@ -87,6 +89,7 @@ def gqa_config() -> ModelConfig:
         use_value_embeddings=False,
         use_per_layer_scalars=False,
         use_smear=False,
+        window_pattern=None,
     )
 
 
@@ -109,6 +112,7 @@ def sliding_window_config() -> ModelConfig:
         use_value_embeddings=False,
         use_per_layer_scalars=False,
         use_smear=False,
+        window_pattern=None,
         sliding_window_size=8,
         n_global_tokens=1,
     )
@@ -119,7 +123,7 @@ def train_config() -> TrainingConfig:
     """Small training config for testing."""
     return TrainingConfig(
         batch_size=2,
-        optimizer="adamw",    # Use AdamW for test speed (Muon is slower to JIT)
+        optimizer="adamw",  # Use AdamW for test speed (Muon is slower to JIT)
         learning_rate=1e-3,
         warmup_steps=0,
         total_steps=50,
